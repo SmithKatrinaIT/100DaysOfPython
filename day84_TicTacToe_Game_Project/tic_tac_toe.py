@@ -13,8 +13,6 @@ class TicTacToe:
         self.current_player = "X"
         self.scores = {"X": 0, "O": 0, "Draws": 0}
         self.game_mode = "1" # 1 for single player; 2 for multi-player
-        self.ai_scores = 0
-        self.human_o_score = 0
         
     def reset_game(self):
         self.board = [[" ", " ", " "],[" ", " ", " "], [" ", " ", " "]]

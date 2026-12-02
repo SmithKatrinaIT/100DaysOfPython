@@ -1,0 +1,679 @@
+from datetime import datetime
+from pathlib import Path
+import ttkbootstrap as tb 
+from ttkbootstrap.constants import *
+from tkinter import font
+from wonderwords import RandomWord
+from PIL import Image, ImageTk
+import json
+
+BASE_DIR = Path(__file__).resolve().parent
+
+class TypingSpeedTest(tb.Window):
+    
+    # Track typing attempts for recent scores, best score
+    SCORES_FILE = BASE_DIR / "typing_speed_test_scores.json"
+    PLACEHOLDER_TEXT = "Begin typing here to start the test"
+    
+    
+    def __init__(self, themename="flatly", title="Typing Speed Test", window_size=(700, 700), word_count=100):
+        super().__init__(themename=themename)
+        self.title(title)
+        self.geometry(f"{window_size[0]}x{window_size[1]}")
+
+        # Test configuration & state
+        self.duration = 60
+        self.time_left = self.duration
+        self.test_started = False
+        self.timer_id = None
+        self.word_count = word_count
+        
+        # Typing and scoring state
+        self.current_word_index = 0
+        self.correct_chars = 0
+        self.total_typed_chars = 0
+        self.words_attempted = 0
+        self.mistakes = []  # List of (expected_word, typed_word)
+        self.scores = self._load_scores()
+        self.session_best_cpm = 0
+
+        # UI State variables
+        self.cpm_var = tb.StringVar(value="0")
+        self.wpm_var = tb.StringVar(value="0")
+        self.time_var = tb.StringVar(value=str(self.duration))
+        self.is_paused = False
+
+        self._setup_styles()
+        self._build_ui()
+
+    def _setup_styles(self):
+        self.style.configure(
+            "StatBox.TLabel",
+            background="#ffffff",
+            foreground="#111111",
+            font=("Segoe UI", 14),
+            padding=(6, 3),
+        )
+        
+        
+    @staticmethod   
+    def load_header_banner(image_path: str, target_height: int = 56, tolerance: int = 25) -> ImageTk.PhotoImage:
+        """Converts background to transparent, crops whitespace, and scales to target_height."""
+        img = Image.open(image_path).convert("RGBA")
+        pixels = img.load()
+        width, height = img.size
+
+        # Sample the top-left pixel as the background color to remove
+        bg_r, bg_g, bg_b, _ = pixels[0, 0]
+
+        for y in range(height):
+            for x in range(width):
+                r, g, b, a = pixels[x, y]
+                if (
+                    abs(r - bg_r) <= tolerance
+                    and abs(g - bg_g) <= tolerance
+                    and abs(b - bg_b) <= tolerance
+                ):
+                    pixels[x, y] = (r, g, b, 0)
+
+        # Trim empty transparent margins so the 56px height applies directly to the graphic
+        bbox = img.getbbox()
+        if bbox:
+            img = img.crop(bbox)
+
+        # Scale proportionally to target_height (between 48 and 64 px)
+        aspect_ratio = img.width / img.height
+        new_width = int(target_height * aspect_ratio)
+        img = img.resize((new_width, target_height), Image.Resampling.LANCZOS)
+
+        return ImageTk.PhotoImage(img)
+
+    def _build_ui(self):
+        self.container = tb.Frame(self, padding=24, bootstyle="primary")
+        self.container.pack(fill=BOTH, expand=True)
+        self.container.bind("<Configure>", self._on_container_resize)
+        
+        # Load and attach the transparent banner image (56px height)
+        self.title_photo = self.load_header_banner(BASE_DIR / "static" / "images" / "typing_test_banner.jpg")
+        self.label = tb.Label(
+            self.container,
+            image=self.title_photo,
+            bootstyle="inverse-primary",
+        )
+        self.label.pack(pady=(48, 16))
+
+        # Header & word display
+        self.stats_header(self.container)
+        self.create_word_display(frame=self.container)
+
+        # Typing Entry box + bindings
+        self.type_entry = tb.Entry(self.container, font=("Segoe UI", 18), justify="center")
+        self.type_entry.pack(fill=X, ipady=16)
+        self._setup_entry_placeholder()
+        self.type_entry.focus_set()
+
+        self.type_entry.bind("<FocusOut>", self._on_entry_focus_out)
+        self.type_entry.bind("<KeyPress>", self._on_first_keypress)
+        self.type_entry.bind("<KeyRelease>", self._on_key_release)
+        self.type_entry.bind("<space>", self.on_space_press)
+
+        # Bottom controls row aligned to the right of self.container
+        self.bottom_controls = tb.Frame(self.container, bootstyle="primary")
+        self.bottom_controls.pack(fill=X, pady=(12, 0))
+
+        restart_font = font.Font(family="Segoe UI", size=16, underline=True)
+        self.style.configure(
+            "warning.Link.TButton",
+            font=restart_font,
+            padding=0,
+            background=self.style.colors.primary,
+        )
+
+        self.restart_btn = tb.Button(
+            self.bottom_controls,
+            text="Restart Typing Test",
+            bootstyle="warning-link",
+            cursor="hand2",
+            command=self.restart_test,
+        )
+        self.restart_btn.pack(side=RIGHT)
+
+        # Load initial words
+        self.load_word_display(self.word_count)
+        
+    def _on_container_resize(self, event=None):
+        """Keeps the results overlay aligned below status_bar if the window is resized."""
+        if hasattr(self, "results_overlay") and self.results_overlay.winfo_exists():
+            top_offset = self.status_bar.winfo_y() + self.status_bar.winfo_height() + 12
+            new_height = max(0, self.container.winfo_height() - top_offset)
+            self.results_overlay.place_configure(
+                x=0,
+                y=top_offset,
+                relwidth=1.0,
+                height=new_height,
+            )
+       
+     
+    def _setup_entry_placeholder(self):
+        self.has_placeholder = True
+        self.type_entry.delete(0, END)
+        self.type_entry.insert(0, self.PLACEHOLDER_TEXT)
+        self.type_entry.configure(foreground="#888888")
+
+    def _clear_placeholder(self):
+        if self.has_placeholder:
+            self.type_entry.delete(0, END)
+            self.type_entry.configure(foreground="#111111")
+            self.has_placeholder = False
+
+    def _on_entry_focus_out(self, event):
+        if not self.type_entry.get() and not self.test_started:
+            self._setup_entry_placeholder()
+
+    def stats_header(self, master_frame):
+        self.status_bar = tb.Frame(
+            master_frame,
+            bootstyle="light",
+            borderwidth=1,
+            relief="solid",
+            padding=(8, 8),
+        )
+        self.status_bar.pack(fill=X)
+
+        self.stats_group = tb.Frame(self.status_bar, bootstyle=LIGHT, padding=(0, 8))
+        self.stats_group.columnconfigure((0, 1, 2, 3), weight=1)
+        self.stats_group.rowconfigure(0, weight=1)
+        self.stats_group.pack(fill=X, expand=True)
+
+        # Metric boxes
+        self._add_stat("Corrected CPM:", self.cpm_var, 0, 0)
+        self._add_stat("WPM:", self.wpm_var, 0, 1)
+        self._add_stat("Time left:", self.time_var, 0, 2)
+
+        # Pause / Resume toggle button in the top-right header
+        self.pause_btn = tb.Button(
+            self.stats_group,
+            text="Pause",
+            bootstyle="warning",
+            cursor="hand2",
+            width=8,
+            state="disabled",
+            command=self.toggle_pause,
+        )
+        self.pause_btn.grid(row=0, column=3, padx=(0, 8), sticky="e")
+
+
+    def _add_stat(self, label_text, text_var, row, col):
+        stats_frame = tb.Frame(self.stats_group, bootstyle=LIGHT)
+        stats_frame.grid(row=row, column=col, padx=5)
+
+        lbl = tb.Label(
+            stats_frame,
+            text=label_text,
+            bootstyle="inverse-light",
+            font=("Segoe UI", 14),
+        )
+        lbl.pack(side=LEFT, padx=(0, 10))
+
+        val_box = tb.Label(
+            stats_frame,
+            textvariable=text_var,
+            style="StatBox.TLabel",
+            width=4,
+            anchor=E,
+        )
+        val_box.pack(side=LEFT, padx=(0, 12))
+        
+        
+    def toggle_pause(self):
+        if not self.test_started:
+            return
+
+        if not self.is_paused:
+            # 1. Pause timer and disable typing
+            self.is_paused = True
+            if self.timer_id:
+                self.after_cancel(self.timer_id)
+                self.timer_id = None
+            self.type_entry.config(state="disabled")
+            self.pause_btn.config(text="Resume", bootstyle="success")
+
+            # 2. Save active tag ranges before masking text
+            self._saved_tags = {
+                tag: self.words_display.tag_ranges(tag)
+                for tag in ("current", "correct", "wrong")
+            }
+
+            # 3. Mask words with dots matching each word's exact length
+            masked_text = "    ".join("•" * len(w) for w in self.list_of_words)
+            self.words_display.config(state="normal")
+            self.words_display.delete("1.0", END)
+            self.words_display.insert("1.0", masked_text)
+            self.words_display.tag_add("paused_overlay", "1.0", "end")
+            self.words_display.config(state="disabled")
+        else:
+            # 1. Resume timer and re-enable typing
+            self.is_paused = False
+            self.type_entry.config(state="normal")
+            self.type_entry.focus_set()
+            self.pause_btn.config(text="Pause", bootstyle="warning")
+
+            # 2. Restore original words and reapply saved tags
+            self.words_display.config(state="normal")
+            self.words_display.tag_remove("paused_overlay", "1.0", "end")
+            self.words_display.delete("1.0", END)
+            self.words_display.insert("1.0", "    ".join(self.list_of_words))
+
+            for tag, ranges in getattr(self, "_saved_tags", {}).items():
+                for i in range(0, len(ranges), 2):
+                    self.words_display.tag_add(tag, ranges[i], ranges[i + 1])
+
+            self.words_display.config(state="disabled")
+            if 0 <= self.current_word_index < len(self.word_positions):
+                self.words_display.see(self.word_positions[self.current_word_index][0])
+
+            self.timer_id = self.after(1000, self._countdown)
+
+
+    def create_word_display(self, frame):
+        self.word_frame = tb.Frame(frame, bootstyle=DEFAULT)
+        self.word_frame.pack(fill=X)
+
+        self.words_display = tb.Text(
+            self.word_frame,
+            height=5,
+            wrap="word",
+            spacing1=12,
+            spacing2=12,
+            spacing3=12,
+            cursor="arrow",
+            state="disabled",
+            font=("Segoe UI", 24),
+        )
+        self.words_display.pack(fill=X, expand=True)
+        self.words_display.configure(padx=20, pady=20)
+
+
+        self.words_display.tag_configure("current", background="#d9edf7", foreground="#000000")
+        self.words_display.tag_configure("correct", foreground="#28a745")
+        self.words_display.tag_configure("wrong", foreground="#dc3545")
+        self.words_display.tag_configure("paused_overlay", foreground="#adb5bd")
+        
+        # Ensure green/red character highlights render on top of the blue "current" highlight
+        self.words_display.tag_raise("correct", "current")
+        self.words_display.tag_raise("wrong", "current")
+
+    def load_word_display(self, word_count=200):
+        self.current_word_index = 0
+
+        rw = RandomWord()
+        self.list_of_words = rw.random_words(word_count)
+
+        self.words_display.config(state="normal")
+        self.words_display.delete("1.0", END)
+        self.words_display.insert("1.0", "    ".join(self.list_of_words))
+        self.words_display.config(state="disabled")
+
+        # Build (start, end) index pairs for each word
+        self.word_positions = []
+        offset = 0
+        separator_len = 4
+
+        for word in self.list_of_words:
+            start_index = f"1.0 + {offset} chars"
+            end_index = f"1.0 + {offset + len(word)} chars"
+            self.word_positions.append((start_index, end_index))
+            offset += len(word) + separator_len
+
+        self.highlight_word(0)
+
+    def highlight_word(self, index):
+        self.words_display.tag_remove("current", "1.0", "end")
+
+        if 0 <= index < len(self.word_positions):
+            start_index, end_index = self.word_positions[index]
+            self.words_display.tag_add("current", start_index, end_index)
+            self.words_display.see(start_index)
+
+    # --- Timer & Metrics Logic ---
+
+    def _on_first_keypress(self, event):
+        # Ignore modifier keys (Shift, Ctrl, Alt) before typing starts
+        if not self.test_started and event.char and event.char.isprintable():
+            self.pause_btn.configure(state="normal")
+            self._clear_placeholder()
+            self.test_started = True
+            self.timer_id = self.after(1000, self._countdown)
+            
+    def _on_key_release(self, event):
+        # Ignore spacebar (handled by on_space_press) or finished tests
+        if event.keysym == "space" or self.time_left <= 0 or self.has_placeholder:
+            return
+        if self.current_word_index >= len(self.word_positions):
+            return
+
+        typed = self.type_entry.get()
+        expected_word = self.list_of_words[self.current_word_index]
+        word_start_idx, word_end_idx = self.word_positions[self.current_word_index]
+
+        # Clear previous character tags on the active word (handles Backspace cleanly)
+        self.words_display.tag_remove("correct", word_start_idx, word_end_idx)
+        self.words_display.tag_remove("wrong", word_start_idx, word_end_idx)
+
+        # Highlight each typed character up to the length of the expected word
+        compare_len = min(len(typed), len(expected_word))
+        for i in range(compare_len):
+            char_start = f"{word_start_idx} + {i} chars"
+            char_end = f"{word_start_idx} + {i + 1} chars"
+            tag = "correct" if typed[i] == expected_word[i] else "wrong"
+            self.words_display.tag_add(tag, char_start, char_end)
+
+        # Optional visual alert on the Entry box if the user types extra characters
+        if len(typed) > len(expected_word) or not expected_word.startswith(typed):
+            self.type_entry.configure(bootstyle="danger")
+        else:
+            self.type_entry.configure(bootstyle="default")
+
+    def _countdown(self):
+        self.time_left -= 1
+        self.time_var.set(str(self.time_left))
+        self._update_metrics()
+        
+        if self.time_left == 0:
+            self._finish_test()
+            
+        else:
+            self.timer_id = self.after(1000, self._countdown)
+        
+
+    def _update_metrics(self):
+        elapsed_seconds = self.duration - self.time_left
+        if elapsed_seconds > 0:
+            # Standard typing test formula: 1 word = 5 characters
+            cpm = round((self.correct_chars / elapsed_seconds) * 60)
+            wpm = round(cpm / 5)
+            self.cpm_var.set(str(cpm))
+            self.wpm_var.set(str(wpm))
+
+    def _finish_test(self):
+        self.test_started = False
+        
+        # 1. Cancel any active timer loop so timers don't double-speed
+        if self.timer_id is not None:
+            self.after_cancel(self.timer_id)
+            self.timer_id = None
+        
+        self.type_entry.config(state="disabled")
+        self.words_display.tag_remove("current", "1.0", "end")
+
+        # Disable pause button if present
+        if hasattr(self, "pause_btn") and self.pause_btn.winfo_exists():
+            self.pause_btn.configure(state="disabled")
+
+        # Calculate final Corrected CPM, WPM, and Accuracy
+        elapsed_seconds = self.duration - self.time_left
+        self.elapsed_minutes = elapsed_seconds / 60
+
+        if self.elapsed_minutes > 0:
+            corrected_cpm = round(self.correct_chars / self.elapsed_minutes)
+            wpm = round((self.correct_chars / 5) / self.elapsed_minutes)
+        else:
+            corrected_cpm = 0
+            wpm = 0
+            
+        accuracy = (
+            round((self.correct_chars / self.total_typed_chars) * 100)
+            if self.total_typed_chars > 0
+            else 0
+        )
+
+        self.cpm_var.set(str(corrected_cpm))
+        self.wpm_var.set(str(wpm))
+
+        # Save completed attempt using your existing _save_score method
+        self._save_score(corrected_cpm, wpm, accuracy)
+
+        # Show the final results overlay
+        self._show_results_overlay()
+
+
+
+
+    def on_space_press(self, event):
+        if self.time_left <= 0 or self.current_word_index >= len(self.list_of_words) or self.has_placeholder:
+            return "break"
+
+        typed_word = self.type_entry.get().strip()
+        self.type_entry.delete(0, END)
+        self.type_entry.configure(bootstyle="default")
+
+        if not typed_word:
+            return "break"
+
+        expected_word = self.list_of_words[self.current_word_index]
+        start_idx, end_idx = self.word_positions[self.current_word_index]
+
+        # Clear partial per-character tags before applying final word result
+        self.words_display.tag_remove("correct", start_idx, end_idx)
+        self.words_display.tag_remove("wrong", start_idx, end_idx)
+
+        self.words_attempted += 1
+        self.total_typed_chars += len(typed_word) + 1
+
+        if typed_word == expected_word:
+            self.correct_chars += len(expected_word) + 1
+            self.words_display.tag_add("correct", start_idx, end_idx)
+        else:
+            self.mistakes.append((expected_word, typed_word))
+            self.words_display.tag_add("wrong", start_idx, end_idx)
+
+        self.current_word_index += 1
+        self._update_metrics()
+
+        if self.current_word_index < len(self.list_of_words):
+            self.highlight_word(self.current_word_index)
+        else:
+            self._finish_test()
+
+        return "break"
+    
+    
+    def _load_scores(self) -> list:
+        """Loads past test results from SCORES_FILE, returning an empty list if none exist."""
+        if not self.SCORES_FILE.exists():
+            return []
+        try:
+            data = json.loads(self.SCORES_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (json.JSONDecodeError, OSError):
+            return []
+
+    def _save_score(self, cpm: int, wpm: int, accuracy: int):
+        """Appends the latest attempt and writes updated history to SCORES_FILE."""
+        self.scores.append({
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "cpm": cpm,
+            "wpm": wpm,
+            "accuracy": accuracy,
+        })
+        self.SCORES_FILE.write_text(json.dumps(self.scores, indent=2), encoding="utf-8")
+
+    def _get_best_cpm(self) -> int:
+        if not self.scores:
+            return 0
+        return max(entry.get("cpm", 0) for entry in self.scores)
+
+    def _format_most_recent(self) -> str:
+        if not self.scores:
+            return "N/A"
+        last = self.scores[-1]
+        return f"{last['wpm']} WPM ({last['cpm']} CPM)"
+
+
+    def restart_test(self):
+        if hasattr(self, "results_overlay") and self.results_overlay.winfo_exists():
+            self.results_overlay.destroy()
+        
+        # 1. Cancel any active timer loop so timers don't double-speed
+        if self.timer_id is not None:
+            self.after_cancel(self.timer_id)
+            self.timer_id = None
+
+        # 2. Reset state & stats bar variables
+        self.test_started = False
+        self.time_left = self.duration
+        self.correct_chars = 0
+        self.cpm_var.set("0")
+        self.wpm_var.set("0")
+        self.time_var.set(str(self.duration))
+        self.total_typed_chars = 0
+        self.words_attempted = 0
+        self.mistakes = []
+        self.is_paused = False
+
+        # 3. Re-enable & clear the Entry box, restore focus
+        self.type_entry.config(state="normal")
+        self._setup_entry_placeholder()
+        self.type_entry.configure(bootstyle="default")
+        self.type_entry.focus_set()
+        
+        # 4. Re-set the Pause/Resume button state
+        self.pause_btn.config(text="Pause", bootstyle="warning")
+        self.pause_btn.configure(state="disabled")
+        
+
+        # 4. Load a fresh word list & highlight word 0
+        self.load_word_display(self.word_count)
+        
+        
+    def _show_results_overlay(self):
+        # 1. Disable typing input and update session best
+        self.type_entry.configure(state="disabled")
+        corrected_cpm = int(self.cpm_var.get())
+        wpm = int(self.wpm_var.get())
+
+        if corrected_cpm > self.session_best_cpm:
+            self.session_best_cpm = corrected_cpm
+
+        # 2. Remove any existing overlay before creating a new one
+        if hasattr(self, "results_overlay") and self.results_overlay.winfo_exists():
+            self.results_overlay.destroy()
+
+        # 3. Position overlay immediately below self.status_bar
+        self.container.update_idletasks()
+        top_offset = self.status_bar.winfo_y() + self.status_bar.winfo_height() + 12
+
+        self.results_overlay = tb.Frame(self.container, bootstyle="light", padding=(24, 16))
+        self.results_overlay.place(
+            x=0,
+            y=top_offset,
+            relwidth=1.0,
+            height=self.container.winfo_height() - top_offset,
+        )
+        self.results_overlay.lift()
+        
+        label_text = ""
+        if self.time_left == 0:
+            label_text = "Time's Up! Here are your final results:"
+        else:
+            label_text = "Test stopped. Here are your final results:"
+
+        # 4. Header & Main Score Headline
+        tb.Label(
+            self.results_overlay,
+            text=label_text,
+            font=("Segoe UI", 15, "bold"),
+            bootstyle="inverse-light",
+            anchor="center",
+        ).pack(pady=(4, 10))
+
+        tb.Label(
+            self.results_overlay,
+            text=f"{corrected_cpm} Characters Per Minute",
+            font=("Segoe UI", 24, "bold"),
+            foreground="#2C3E50",
+            bootstyle="inverse-light",
+        ).pack()
+
+        tb.Label(
+            self.results_overlay,
+            text=f"({wpm} Words Per Minute)",
+            font=("Segoe UI", 17, "bold"),
+            foreground="#18BC9C",
+            bootstyle="inverse-light",
+        ).pack(pady=(2, 8))
+
+        # Session Best Score
+        tb.Label(
+            self.results_overlay,
+            text=f"Your Session Best: {self.session_best_cpm} Characters Per Minute",
+            font=("Segoe UI", 12, "bold"),
+            bootstyle="secondary",
+        ).pack(pady=(0, 12))
+
+        # Raw CPM & Mistake Summary Line
+        raw_cpm = (
+            round(self.total_typed_chars / self.elapsed_minutes)
+            if self.elapsed_minutes > 0
+            else 0
+        )
+        
+        mistake_count = len(self.mistakes)
+        summary_text = (
+            f"In reality, you typed {raw_cpm} Characters Per Minute, "
+            f"but you made {mistake_count} mistake(s) (out of {self.words_attempted} words), "
+            f"which were not counted in your corrected score."
+        )
+        tb.Label(
+            self.results_overlay,
+            text=summary_text,
+            font=("Segoe UI", 11),
+            wraplength=560,
+            justify="center",
+            bootstyle="inverse-light",
+        ).pack(pady=(0, 12))
+
+        # 5. Scrollable Mistakes Section
+        tb.Label(
+            self.results_overlay,
+            text="Your mistakes were:" if self.mistakes else "No mistakes—clean run!",
+            font=("Segoe UI", 12, "bold"),
+            bootstyle="inverse-light",
+        ).pack(pady=(0, 6))
+
+        if self.mistakes:
+            mistakes_scroll = tb.ScrolledFrame(
+                self.results_overlay,
+                autohide=True,
+                bootstyle="light",
+                height=140,
+            )
+            mistakes_scroll.pack(fill="x", padx=40, pady=(0, 12))
+
+            for expected, typed in self.mistakes:
+                tb.Label(
+                    mistakes_scroll,
+                    text=f'•  Instead of "{expected}", you typed "{typed}".',
+                    font=("Segoe UI", 11),
+                    bootstyle="inverse-light",
+                    anchor="w",
+                ).pack(fill="x", padx=12, pady=2)
+
+        # 6. Action Button
+        tb.Button(
+            self.results_overlay,
+            text="Take Test Again",
+            bootstyle="primary",
+            cursor="hand2",
+            padding=(20, 8),
+            command=self.restart_test,
+        ).pack(pady=(8, 4))
+
+
+        
+    
+
+
+if __name__ == "__main__":
+    app = TypingSpeedTest()
+    app.mainloop()

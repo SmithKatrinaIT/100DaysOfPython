@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Typing Speed Test</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/typing_test.css') }}">
+</head>
+<body>
+  <main class="container" id="container">
+    <h1 class="banner">
+      <img src="{{ url_for('static', filename='images/typing_test_banner.png') }}"
+           alt="Typing Speed Test" height="56">
+    </h1>
+
+    <section class="stats-bar" id="stats-bar" aria-label="Test statistics">
+      <div class="stat">
+        <span class="stat-label">Corrected CPM:</span>
+        <span class="stat-value" id="cpm">0</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">WPM:</span>
+        <span class="stat-value" id="wpm">0</span>
+      </div>
+      <div class="stat">
+        <span class="stat-label">Time left:</span>
+        <span class="stat-value" id="time-left" aria-live="off">{{ duration }}</span>
+      </div>
+      <button type="button" class="btn btn-warning" id="pause-btn" disabled>Pause</button>
+    </section>
+
+    <div class="word-display" id="word-display" aria-label="Words to type"></div>
+
+    <input type="text" class="type-entry" id="type-entry"
+           placeholder="{{ placeholder }}" aria-label="Type the highlighted word"
+           autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" autofocus>
+
+    <div class="bottom-controls">
+      <button type="button" class="btn-link" id="restart-btn">Restart Typing Test</button>
+    </div>
+
+    <section class="results-overlay" id="results-overlay" hidden aria-live="polite">
+      <h2 class="results-heading" id="results-heading"></h2>
+      <p class="results-cpm" id="results-cpm"></p>
+      <p class="results-wpm" id="results-wpm"></p>
+      <p class="results-best" id="results-best"></p>
+      <p class="results-summary" id="results-summary"></p>
+      <h3 class="results-mistakes-heading" id="results-mistakes-heading"></h3>
+      <ul class="results-mistakes" id="results-mistakes"></ul>
+      <div class="results-actions">
+        <button type="button" class="btn btn-primary" id="again-btn">Take Test Again</button>
+        <button type="button" class="btn btn-secondary" id="close-btn">Close</button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    // Settings from the server (top of app.py)
+    window.TYPING_TEST_CONFIG = {
+      duration: {{ duration | tojson }},
+      wordCount: {{ word_count | tojson }},
+      initialWords: {{ words | tojson }},
+      wordsUrl: {{ url_for('api_words') | tojson }},
+    };
+  </script>
+  <script src="{{ url_for('static', filename='js/typing_test.js') }}"></script>
+</body>
+</html>
